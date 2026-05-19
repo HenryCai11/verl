@@ -60,6 +60,11 @@ class SamplingConfig(BaseConfig):
     top_p: float = 1.0
     do_sample: bool = True
     n: int = 1
+    # Optional override for response length when used as val_kwargs. None falls
+    # back to RolloutConfig.response_length. Required if val should generate
+    # longer sequences than training (and rollout.max_model_len must be large
+    # enough to accommodate prompt_length + this value).
+    response_length: Optional[int] = None
 
 
 @dataclass

@@ -605,7 +605,7 @@ def process_validation_metrics(
 
     np_mean = np.mean
     np_std = np.std
-    reduce_fns_best_worst = [np.max, np.min]
+    reduce_fns_best_worst_mean = [np.max, np.min, np.mean]
     n_bootstrap = 1000
 
     # 2. cache ns list
@@ -652,13 +652,12 @@ def process_validation_metrics(
                         ns_cache[n_resps] = gen_ns(n_resps)
                     ns = ns_cache[n_resps]
 
-                    # compute best/worst metrics
+                    # compute best/worst/mean metrics
                     for n in ns:
-                        # compute best/worst metrics
-                        (bon_mean, bon_std), (won_mean, won_std) = bootstrap_metric(
+                        (bon_mean, bon_std), (won_mean, won_std), (mon_mean, mon_std) = bootstrap_metric(
                             data=var_vals,
                             subset_size=n,
-                            reduce_fns=reduce_fns_best_worst,
+                            reduce_fns=reduce_fns_best_worst_mean,
                             n_bootstrap=n_bootstrap,
                             seed=seed,
                         )
@@ -666,6 +665,9 @@ def process_validation_metrics(
                         metric[f"best@{n}/std"] = bon_std
                         metric[f"worst@{n}/mean"] = won_mean
                         metric[f"worst@{n}/std"] = won_std
+                        if n != n_resps:
+                            metric[f"mean@{n}/mean"] = mon_mean
+                            metric[f"mean@{n}/std"] = mon_std
 
                         # compute maj metrics
                         if has_pred:

@@ -27,7 +27,23 @@ def _get_attention_functions() -> tuple[Callable, Callable, Callable, Callable]:
     if is_torch_npu_available(check_device=False):
         from verl.utils.npu_flash_attn_utils import index_first_axis, pad_input, rearrange, unpad_input
     else:
-        from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
+        try:
+            from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
+        except ImportError:
+            # Fallback when flash_attn is unavailable. Note that transformers'
+            # `_index_first_axis` is NOT semantically equivalent to flash_attn's
+            # `index_first_axis`: it pre-flattens (B, S, ...) -> (B*S, ...) before
+            # indexing, while flash_attn expects an already-flattened input. verl
+            # callers (e.g. workers/utils/padding.py) pre-flatten themselves, so we
+            # provide a direct gather to match flash_attn's behavior.
+            from einops import rearrange
+            from transformers.modeling_flash_attention_utils import (
+                _pad_input as pad_input,
+                _unpad_input as unpad_input,
+            )
+
+            def index_first_axis(input, indices):  # noqa: A001
+                return input[indices]
 
     _index_first_axis, _pad_input, _rearrange, _unpad_input = index_first_axis, pad_input, rearrange, unpad_input
 

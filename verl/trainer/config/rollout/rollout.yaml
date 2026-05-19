@@ -161,6 +161,11 @@ val_kwargs:
   # Whether to sample during training rollout. False uses greedy sampling.
   do_sample: False
 
+  # Optional override of response_length specifically for validation. If null,
+  # the global rollout.response_length is used. Set this to allow longer val
+  # generations than training (rollout.max_model_len must be large enough).
+  response_length: null
+
 # Multi-turn tool config.
 multi_turn:
 

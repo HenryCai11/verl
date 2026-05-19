@@ -45,6 +45,10 @@ class DistillationLossConfig(BaseConfig):
     log_prob_min_clamp (float, optional):
         Minimum value to clamp log probabilities for stability, e.g., log q - log p where p or q are
         very close to zero. If None, no clamping is applied.
+    interpolation_alpha (float):
+        Interpolation weight for the logit_interp loss mode. Controls the mixture
+        p_target = alpha * p_teacher + (1-alpha) * p_student. alpha=1.0 reduces to
+        standard forward KL; smaller values create softer targets closer to the student.
     use_policy_gradient (bool):
         Whether to incorporate distillation loss as a reward, as done
         by https://thinkingmachines.ai/blog/on-policy-distillation/. Recommended to use loss_mode=k1.
@@ -68,6 +72,7 @@ class DistillationLossConfig(BaseConfig):
     distillation_loss_coef: float = 1.0
     loss_max_clamp: Optional[float] = 10.0
     log_prob_min_clamp: Optional[float] = -10.0
+    interpolation_alpha: float = 0.5
 
     use_policy_gradient: bool = True
     policy_loss_mode: str = "vanilla"
@@ -103,6 +108,13 @@ class DistillationLossConfig(BaseConfig):
                 "(use_policy_gradient=False). With policy gradient, the update uses only the sampled"
                 " token's logprob ∇logπ(a), so the top-k distributional signal (how non-sampled logits "
                 "should move) is largely unused."
+            )
+
+        if self.use_policy_gradient and self.loss_mode == "logit_interp":
+            print(
+                "WARNING: logit_interp is most effective as a supervised distillation loss "
+                "(use_policy_gradient=False). With policy gradient, only the sampled token's logprob "
+                "gradient is used, so the interpolated top-k distributional signal is largely wasted."
             )
 
         if not self.use_policy_gradient and self.loss_mode == "k1":
