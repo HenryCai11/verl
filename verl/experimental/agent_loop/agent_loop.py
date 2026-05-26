@@ -235,6 +235,16 @@ class AgentLoopBase(ABC):
                 mm_processor_kwargs["sampling_rate"] = int(sampling_rate)
         return mm_processor_kwargs
 
+    def _get_target_response_length(self, sampling_params: Optional[dict[str, Any]] = None) -> int:
+        response_length = self.rollout_config.response_length
+        if sampling_params is not None:
+            max_new_tokens = sampling_params.get("max_new_tokens")
+            if max_new_tokens is None:
+                max_new_tokens = sampling_params.get("max_tokens")
+            if max_new_tokens is not None:
+                response_length = int(max_new_tokens)
+        return int(response_length)
+
     async def process_vision_info(self, messages: list[dict]) -> dict:
         """Backward-compatible wrapper for multi-modal extraction."""
         return await self.process_multi_modal_info(messages)
@@ -488,6 +498,8 @@ class AgentLoopWorker:
             sampling_params["top_p"] = config.val_kwargs.top_p
             sampling_params["top_k"] = config.val_kwargs.top_k
             sampling_params["temperature"] = config.val_kwargs.temperature
+            if config.val_kwargs.max_new_tokens is not None:
+                sampling_params["max_new_tokens"] = int(config.val_kwargs.max_new_tokens)
 
         # by default, we assume it's a single turn agent
         if "agent_name" not in batch.non_tensor_batch:
@@ -579,6 +591,9 @@ class AgentLoopWorker:
     async def _agent_loop_postprocess(self, output, validate, **kwargs) -> _InternalAgentLoopOutput:
         """Perform post-processing operations on the output of each individual agent loop."""
         output.extra_fields["raw_prompt"] = kwargs["raw_prompt"]
+        target_response_length = int(
+            output.extra_fields.get("target_response_length", self.rollout_config.response_length)
+        )
 
         # Some AgentLoop may have already computed the reward score, e.g SWE-agent.
 
@@ -617,7 +632,7 @@ class AgentLoopWorker:
         response_output = self.tokenizer.pad(
             {"input_ids": output.response_ids},
             padding="max_length",
-            max_length=self.rollout_config.response_length,
+            max_length=target_response_length,
             return_tensors="pt",
             return_attention_mask=True,
         )
@@ -628,7 +643,7 @@ class AgentLoopWorker:
         response_mask_output = self.tokenizer.pad(
             {"input_ids": output.response_mask},
             padding="max_length",
-            max_length=self.rollout_config.response_length,
+            max_length=target_response_length,
             return_tensors="pt",
             return_attention_mask=False,
         )
@@ -637,7 +652,7 @@ class AgentLoopWorker:
 
         response_logprobs = None
         if output.response_logprobs is not None:
-            pad_size = self.rollout_config.response_length - len(output.response_logprobs)
+            pad_size = target_response_length - len(output.response_logprobs)
             response_logprobs = torch.tensor(output.response_logprobs + [0.0] * pad_size).unsqueeze(0)
 
         response_mask = response_mask_output["input_ids"] * response_output["attention_mask"]

@@ -39,6 +39,13 @@ distillation_loss:
   # Optional min clamp value for log probabilities for stability, e.g., log q - log p where p or q are very close to zero.
   log_prob_min_clamp: null
 
+  # Interpolation weight for reverse-KL interpolation modes.
+  # For `loss_mode=reverse_kl_interp` or `reverse_kl_dist_interp`, the OPD reward is transformed as
+  # log((1 - alpha) * exp(log p_teacher - log p_student) + alpha).
+  # For `loss_mode=reverse_kl_k3_dist_interp`, that interpolated log-ratio is passed through the
+  # k3/low-variance KL estimator. alpha=0 recovers the non-interpolated estimator.
+  interpolation_alpha: 0.0
+
   # Whether to incorporate distillation loss as a reward.
   use_policy_gradient: false
 

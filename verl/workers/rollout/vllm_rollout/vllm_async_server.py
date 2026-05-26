@@ -78,6 +78,16 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 
+def _get_int_env(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer for {name}: {value!r}") from exc
+
+
 class vLLMHttpServer:
     """vLLM http server in single node, this is equivalent to launch server with command line:
     ```
@@ -955,6 +965,15 @@ class vLLMReplica(RolloutReplica):
             node_id = worker_node_ids[node_rank * gpus_per_replica_node]
             prefix = self._get_server_name_prefix()
             if self.is_reward_model:
+                vllm_port_base = _get_int_env("VERL_VLLM_PORT_BASE_REWARD", 38000)
+            elif self.is_teacher_model:
+                vllm_port_base = _get_int_env("VERL_VLLM_PORT_BASE_TEACHER", 37000)
+            else:
+                vllm_port_base = _get_int_env("VERL_VLLM_PORT_BASE_ACTOR", 36000)
+            vllm_port_stride = _get_int_env("VERL_VLLM_PORT_STRIDE", 32)
+            vllm_port = vllm_port_base + (self.replica_rank * nnodes + node_rank) * vllm_port_stride
+            vllm_dp_master_port = vllm_port + 16
+            if self.is_reward_model:
                 name = f"{prefix}server_reward_{self.replica_rank}_{node_rank}{self.name_suffix}"
             elif self.is_teacher_model:
                 name = f"{prefix}server_teacher_{self.replica_rank}_{node_rank}{self.name_suffix}"
@@ -974,6 +993,11 @@ class vLLMReplica(RolloutReplica):
                         # https://docs.vllm.ai/en/latest/usage/troubleshooting.html?h=nccl_cumem_enable#known-issues
                         # https://github.com/vllm-project/vllm/blob/c6b0a7d3ba03ca414be1174e9bd86a97191b7090/vllm/worker/worker_base.py#L445
                         "NCCL_CUMEM_ENABLE": "0",
+                        # Reserve a deterministic local bootstrap port block per colocated vLLM server actor.
+                        # vLLM's internal multiproc executor otherwise races on ephemeral loopback ports when
+                        # multiple server actors start at once on one node.
+                        "VLLM_PORT": str(vllm_port),
+                        "VLLM_DP_MASTER_PORT": str(vllm_dp_master_port),
                     }
                 },
                 name=name,

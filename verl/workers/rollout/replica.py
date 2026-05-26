@@ -36,6 +36,39 @@ logger = logging.getLogger(__file__)
 CONTROL_METHOD_CONCURRENCY = 16
 
 
+def _parse_master_port_range(env_key: str) -> list[int] | None:
+    value = os.environ.get(env_key)
+    if not value:
+        return None
+
+    try:
+        start_str, end_str = value.split(",", 1)
+        start = int(start_str.strip())
+        end = int(end_str.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid {env_key}={value!r}. Expected 'start,end'.") from exc
+
+    if start >= end:
+        raise ValueError(f"Invalid {env_key}={value!r}. Expected start < end.")
+
+    return [start, end]
+
+
+def _slice_master_port_range(master_port_range: list[int] | None, replica_rank: int, stride: int = 8) -> list[int] | None:
+    if master_port_range is None:
+        return None
+
+    start, end = master_port_range
+    sliced_start = start + replica_rank * stride
+    sliced_end = min(sliced_start + stride, end)
+    if sliced_start >= sliced_end:
+        raise RuntimeError(
+            f"Replica rank {replica_rank} has no available master-port subrange inside {master_port_range} "
+            f"with stride {stride}."
+        )
+    return [sliced_start, sliced_end]
+
+
 class TokenOutput(BaseModel):
     token_ids: list[int]
     """response token ids"""
@@ -175,6 +208,16 @@ class RolloutReplica(ABC):
         else:
             name_prefix = f"rollout_colocate_{self.replica_rank}{self.name_suffix}"
 
+        master_port_range = None
+        if self.is_teacher_model:
+            master_port_range = _parse_master_port_range("VERL_RAY_MASTER_PORT_RANGE_TEACHER")
+        if master_port_range is None:
+            master_port_range = _parse_master_port_range("VERL_RAY_MASTER_PORT_RANGE")
+        if self.is_teacher_model:
+            # Multiple teacher replicas can start concurrently; give each replica a disjoint
+            # subrange so they don't race for the same MASTER_PORT during group initialization.
+            master_port_range = _slice_master_port_range(master_port_range, self.replica_rank)
+
         worker_group = RayWorkerGroup(
             resource_pool=self.resource_pool,
             ray_cls_with_init=self.get_ray_class_with_init_args(),
@@ -182,6 +225,7 @@ class RolloutReplica(ABC):
             name_prefix=name_prefix,
             use_gpu=use_gpu,
             device_name="cuda" if not is_torch_npu_available(check_device=False) else "npu",
+            master_port_range=master_port_range,
         )
         self.workers = worker_group.workers
         await self.launch_servers()

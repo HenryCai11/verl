@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -34,6 +35,10 @@ DistillationLossFn = Callable[
     ],
     tuple[torch.Tensor, dict[str, Any]],
 ]
+
+_REVERSE_KL_INTERP_LOSS_MODES = {"reverse_kl_interp", "reverse_kl_dist_interp"}
+_REVERSE_KL_K3_INTERP_LOSS_MODES = {"reverse_kl_k3_dist_interp"}
+_REVERSE_KL_INTERPOLATED_LOSS_MODES = _REVERSE_KL_INTERP_LOSS_MODES | _REVERSE_KL_K3_INTERP_LOSS_MODES
 
 
 def is_distillation_enabled(config: Optional[DistillationConfig]) -> bool:
@@ -160,6 +165,23 @@ def compute_topk_loss(
         assert v.shape == expected_shape, f"Expected shape {expected_shape}, but got {v.shape} for {k=}."
 
     return outputs
+
+
+def _compute_interpolated_log_ratio(
+    teacher_log_probs: torch.Tensor, student_log_probs: torch.Tensor, interpolation_alpha: float
+) -> torch.Tensor:
+    """Compute log(((1 - alpha) * p_teacher + alpha * p_student) / p_student)."""
+    reward_log_ratio = teacher_log_probs - student_log_probs
+    log_one_minus_alpha = math.log1p(-interpolation_alpha)
+    log_alpha = float("-inf") if interpolation_alpha == 0 else math.log(interpolation_alpha)
+    return torch.logaddexp(reward_log_ratio + log_one_minus_alpha, reward_log_ratio.new_full((), log_alpha))
+
+
+def _compute_k3_from_log_ratio(log_ratio: torch.Tensor) -> torch.Tensor:
+    """Compute the k3/low-variance KL estimator from log(p_ref / p_current)."""
+    log_ratio = torch.clamp(log_ratio, min=-20, max=20)
+    ratio = torch.exp(log_ratio)
+    return torch.clamp(ratio - log_ratio - 1, min=-10, max=10)
 
 
 def distillation_ppo_loss(
@@ -333,7 +355,21 @@ def compute_forward_kl_topk(
 
 
 @register_distillation_loss(
-    DistillationLossSettings(names=["kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3"], use_estimator=True)
+    DistillationLossSettings(
+        names=[
+            "kl",
+            "k1",
+            "abs",
+            "mse",
+            "k2",
+            "low_var_kl",
+            "k3",
+            "reverse_kl_interp",
+            "reverse_kl_dist_interp",
+            "reverse_kl_k3_dist_interp",
+        ],
+        use_estimator=True,
+    )
 )  # type: ignore[arg-type]
 def compute_distillation_loss_reverse_kl_estimator(
     config: ActorConfig,
@@ -360,11 +396,37 @@ def compute_distillation_loss_reverse_kl_estimator(
     assert teacher_log_probs.shape == student_log_probs.shape == response_mask_bool.shape
 
     loss_config: DistillationLossConfig = distillation_config.distillation_loss
-    distillation_losses = kl_penalty(
-        logprob=student_log_probs, ref_logprob=teacher_log_probs, kl_penalty=loss_config.loss_mode
-    )
+    if loss_config.log_prob_min_clamp is not None:
+        student_log_probs = student_log_probs.clamp_min(loss_config.log_prob_min_clamp)
+        teacher_log_probs = teacher_log_probs.clamp_min(loss_config.log_prob_min_clamp)
+
+    if loss_config.loss_mode in _REVERSE_KL_INTERPOLATED_LOSS_MODES:
+        # The explicit "distribution interpolation" target mixes teacher and student
+        # distributions on the sampled action:
+        #   q_mix(a) = (1 - alpha) * p_teacher(a) + alpha * p_student(a)
+        #
+        # For k1-derived OPD, the per-token reward is log(q_mix / p_student), so the
+        # distillation loss is its negative because the PG wrapper uses -loss as advantage.
+        # For k3-derived OPD, the distillation loss is the k3 estimate of KL(p_student || q_mix).
+        interpolated_log_ratio = _compute_interpolated_log_ratio(
+            teacher_log_probs=teacher_log_probs,
+            student_log_probs=student_log_probs,
+            interpolation_alpha=loss_config.interpolation_alpha,
+        )
+        if loss_config.loss_mode in _REVERSE_KL_K3_INTERP_LOSS_MODES:
+            distillation_losses = _compute_k3_from_log_ratio(interpolated_log_ratio)
+        else:
+            distillation_losses = -interpolated_log_ratio
+    else:
+        distillation_losses = kl_penalty(
+            logprob=student_log_probs, ref_logprob=teacher_log_probs, kl_penalty=loss_config.loss_mode
+        )
     # Since k1 can be negative, log the mean absolute loss.
-    metrics = {
-        "distillation/abs_loss": Metric(AggregationType.MEAN, distillation_losses[response_mask_bool].abs().mean()),
-    }
+    valid_losses = distillation_losses[response_mask_bool]
+    metrics = {"distillation/abs_loss": Metric(AggregationType.MEAN, valid_losses.abs().mean())}
+    if loss_config.loss_mode in _REVERSE_KL_INTERPOLATED_LOSS_MODES:
+        metrics["distillation/interpolation_alpha"] = Metric(AggregationType.MEAN, loss_config.interpolation_alpha)
+        if loss_config.loss_mode in _REVERSE_KL_INTERP_LOSS_MODES and loss_config.interpolation_alpha > 0:
+            reward_floor = valid_losses.new_tensor(math.log(loss_config.interpolation_alpha))
+            metrics["distillation/reward_floor"] = Metric(AggregationType.MEAN, reward_floor)
     return distillation_losses, metrics

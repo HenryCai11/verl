@@ -45,6 +45,14 @@ class DistillationLossConfig(BaseConfig):
     log_prob_min_clamp (float, optional):
         Minimum value to clamp log probabilities for stability, e.g., log q - log p where p or q are
         very close to zero. If None, no clamping is applied.
+    interpolation_alpha (float):
+        Interpolation weight for reverse-KL interpolation modes. For
+        `loss_mode=reverse_kl_interp` or `loss_mode=reverse_kl_dist_interp`,
+        the sampled-token reward transform is
+        `log((1 - alpha) * exp(log p_teacher - log p_student) + alpha)`.
+        For `loss_mode=reverse_kl_k3_dist_interp`, that interpolated log-ratio is passed through
+        the k3/low-variance KL estimator. Must satisfy 0 <= alpha < 1. alpha=0 recovers the
+        non-interpolated estimator, while larger alpha increases smoothing.
     use_policy_gradient (bool):
         Whether to incorporate distillation loss as a reward, as done
         by https://thinkingmachines.ai/blog/on-policy-distillation/. Recommended to use loss_mode=k1.
@@ -68,6 +76,7 @@ class DistillationLossConfig(BaseConfig):
     distillation_loss_coef: float = 1.0
     loss_max_clamp: Optional[float] = 10.0
     log_prob_min_clamp: Optional[float] = -10.0
+    interpolation_alpha: float = 0.0
 
     use_policy_gradient: bool = True
     policy_loss_mode: str = "vanilla"
@@ -103,6 +112,12 @@ class DistillationLossConfig(BaseConfig):
                 "(use_policy_gradient=False). With policy gradient, the update uses only the sampled"
                 " token's logprob ∇logπ(a), so the top-k distributional signal (how non-sampled logits "
                 "should move) is largely unused."
+            )
+
+        if not 0.0 <= self.interpolation_alpha < 1.0:
+            raise ValueError(
+                f"interpolation_alpha must satisfy 0 <= interpolation_alpha < 1, "
+                f"but got {self.interpolation_alpha}."
             )
 
         if not self.use_policy_gradient and self.loss_mode == "k1":
