@@ -319,7 +319,12 @@ def build_cli_args_from_config(config: dict[str, Any]) -> list[str]:
     return cli_args
 
 
-def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional[int], result_dict: dict[str, list]):
+def extract_prompt_logprobs(
+    output: RequestOutput,
+    num_prompt_logprobs: Optional[int],
+    result_dict: dict[str, list],
+    include_sampled_token: bool = False,
+):
     """Extract prompt log probabilities from generation output."""
     if num_prompt_logprobs is None:
         return
@@ -335,15 +340,23 @@ def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional
         else:
             prompt_ids = [None] * num_prompt_logprobs
             prompt_logprobs = [None] * num_prompt_logprobs
+            sampled_token_id = None
+            sampled_token_logprob = None
             # We get either top-k logprobs or top-k plus the sampled logprob (if sampled token is not in top-k)
             assert len(logprobs_dict) in [num_prompt_logprobs, num_prompt_logprobs + 1], len(logprobs_dict)
             for token_id_str, token_logprob in logprobs_dict.items():
                 rank = token_logprob.rank
                 if rank > num_prompt_logprobs:
+                    if include_sampled_token:
+                        sampled_token_id = int(token_id_str)
+                        sampled_token_logprob = token_logprob.logprob
                     continue  # the sampled token is not in the top-k
                 logprob = token_logprob.logprob
                 prompt_ids[rank - 1] = int(token_id_str)
                 prompt_logprobs[rank - 1] = logprob
+            if include_sampled_token and sampled_token_id is not None and sampled_token_id not in prompt_ids:
+                prompt_ids[-1] = sampled_token_id
+                prompt_logprobs[-1] = sampled_token_logprob
             prompt_logprobs_ls.append(prompt_logprobs)
             prompt_ids_ls.append(prompt_ids)
 

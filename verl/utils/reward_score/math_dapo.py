@@ -13,8 +13,33 @@
 # limitations under the License.
 # Adapted from https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/hendrycks_math/utils.py
 
+import os
 import re
 from typing import Optional
+
+
+FLEX_EXTRACT_MODES = {"flex", "loose", "boxed", "fallback"}
+STRICT_EXTRACT_MODES = {"strict", "answer", "answer_only", "default"}
+
+
+def _env_truthy(value: Optional[str]) -> bool:
+    return str(value).strip().lower() in {"1", "true", "yes", "y", "on", "flex", "loose"}
+
+
+def use_flex_extract(flex_extract: Optional[bool] = None) -> bool:
+    """Whether to fall back to boxed-answer extraction when Answer: is absent."""
+    if flex_extract is not None:
+        return bool(flex_extract)
+
+    mode = os.getenv("MATH_DAPO_EXTRACT_MODE", "").strip().lower()
+    if mode:
+        if mode in FLEX_EXTRACT_MODES:
+            return True
+        if mode in STRICT_EXTRACT_MODES:
+            return False
+        return _env_truthy(mode)
+
+    return _env_truthy(os.getenv("MATH_DAPO_FLEX_EXTRACT"))
 
 
 def last_boxed_only_string(string: str) -> Optional[str]:
@@ -163,7 +188,11 @@ def normalize_final_answer(final_answer: str) -> str:
 
 
 def is_correct_minerva(
-    solution_str: str, gt: str, gt_need_extract: bool = False, answer_pattern: str = r"(?i)Answer\s*:\s*([^\n]+)"
+    solution_str: str,
+    gt: str,
+    gt_need_extract: bool = False,
+    answer_pattern: str = r"(?im)^Answer\s*:\s*([^\n]+)",
+    flex_extract: Optional[bool] = None,
 ) -> tuple[bool, str]:
     """Check if the solution is correct according to Minerva criteria.
 
@@ -172,14 +201,25 @@ def is_correct_minerva(
         gt: The ground truth answer
         gt_need_extract: Whether the ground truth needs extraction
         answer_pattern: Regex pattern to extract the answer
+        flex_extract: Whether to fall back to the last \boxed{...} expression
 
     Returns:
         Tuple of (is_correct, normalized_prediction)
     """
-    # Extract answer from solution
+    # Strict mode keeps the original DAPO behavior: only an instructed
+    # "Answer: ..." line is accepted. Flex mode additionally accepts boxed final
+    # answers when the instructed line is missing.
     match = re.findall(answer_pattern, solution_str)
-    extracted_answer = match[-1] if match else "[INVALID]"
-    pred = normalize_final_answer(extracted_answer)
+    if match:
+        extracted_answer = match[-1]
+        pred = normalize_final_answer(extracted_answer)
+    else:
+        pred = "[INVALID]"
+
+    if use_flex_extract(flex_extract) and pred in ("", "[INVALID]"):
+        boxed_answer = last_boxed_only_string(solution_str)
+        extracted_answer = remove_boxed(boxed_answer) if boxed_answer is not None else "[INVALID]"
+        pred = normalize_final_answer(extracted_answer)
 
     # Process ground truth
     if gt_need_extract:
@@ -218,7 +258,11 @@ def is_correct_strict_box(
 
 
 def verify(
-    solution_str: str, answer: str, strict_box_verify: bool = False, pause_tokens_index: Optional[list[int]] = None
+    solution_str: str,
+    answer: str,
+    strict_box_verify: bool = False,
+    pause_tokens_index: Optional[list[int]] = None,
+    flex_extract: Optional[bool] = None,
 ) -> bool:
     """Verify if the solution is correct.
 
@@ -227,6 +271,7 @@ def verify(
         answer: The ground truth answer
         strict_box_verify: Whether to use strict box verification
         pause_tokens_index: Indices of pause tokens
+        flex_extract: Whether to fall back to the last \boxed{...} expression
 
     Returns:
         True if the solution is correct, False otherwise
@@ -235,7 +280,7 @@ def verify(
         correct, pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)
         return correct == 1, pred
 
-    correct, pred = is_correct_minerva(solution_str, answer)
+    correct, pred = is_correct_minerva(solution_str, answer, flex_extract=flex_extract)
     return correct, pred
 
 
@@ -244,6 +289,7 @@ def compute_score(
     ground_truth: str,
     strict_box_verify: bool = False,
     pause_tokens_index: Optional[list[int]] = None,
+    flex_extract: Optional[bool] = None,
 ) -> float:
     """Compute the reward score for a solution.
 
@@ -252,6 +298,7 @@ def compute_score(
         ground_truth: The ground truth answer
         strict_box_verify: Whether to use strict box verification
         pause_tokens_index: Indices of pause tokens
+        flex_extract: Whether to fall back to the last \boxed{...} expression
 
     Returns:
         Reward score (1.0 for correct, -1.0 for incorrect)
@@ -260,7 +307,7 @@ def compute_score(
     solution_str = solution_str[-300:]  # The longest answer in MATH-500 has 159 characters
 
     # Verify the solution
-    correct, pred = verify(solution_str, ground_truth, strict_box_verify, pause_tokens_index)
+    correct, pred = verify(solution_str, ground_truth, strict_box_verify, pause_tokens_index, flex_extract=flex_extract)
 
     reward = 1.0 if correct else -1.0
     acc = correct

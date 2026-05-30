@@ -39,6 +39,16 @@ distillation_loss:
   # Optional min clamp value for log probabilities for stability, e.g., log q - log p where p or q are very close to zero.
   log_prob_min_clamp: null
 
+  # Experimental: shift the teacher top-k distribution toward the sampled rollout token
+  # using the token advantage. Only supported with loss_mode=forward_kl_topk and
+  # use_policy_gradient=false.
+  advantage_shifted_teacher:
+    _target_: verl.workers.config.AdvantageShiftedTeacherConfig
+    enabled: false
+    temperature: 1.0
+    advantage_clip: 5.0
+    normalize: true
+
   # Whether to incorporate distillation loss as a reward.
   use_policy_gradient: false
 

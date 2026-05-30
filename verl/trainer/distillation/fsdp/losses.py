@@ -14,7 +14,6 @@
 
 
 import torch
-import torch.nn.functional as F
 
 from verl.utils.ulysses import (
     get_ulysses_sequence_parallel_world_size,
@@ -32,10 +31,64 @@ def kl_divergence(log_q: torch.Tensor, log_p: torch.Tensor) -> torch.Tensor:
     return kld.sum(dim=-1)
 
 
+def apply_advantage_shift_to_teacher_topk(
+    teacher_topk_log_probs: torch.Tensor,
+    teacher_topk_ids: torch.Tensor,
+    sampled_token_ids: torch.Tensor,
+    advantages: torch.Tensor,
+    config: DistillationConfig,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shift teacher top-k mass toward the sampled token using its advantage."""
+    shift_config = config.distillation_loss.advantage_shifted_teacher
+    if not shift_config.enabled:
+        return teacher_topk_log_probs, None
+
+    if sampled_token_ids is None or advantages is None:
+        raise ValueError("advantage_shifted_teacher requires sampled_token_ids and advantages in the actor batch.")
+
+    if sampled_token_ids.is_nested:
+        sampled_token_ids = sampled_token_ids.values().unsqueeze(0)
+    if advantages.is_nested:
+        advantages = advantages.values().unsqueeze(0)
+    if sampled_token_ids.dim() == 1:
+        sampled_token_ids = sampled_token_ids.unsqueeze(0)
+    if advantages.dim() == 1:
+        advantages = advantages.unsqueeze(0)
+
+    if get_ulysses_sequence_parallel_world_size() > 1 and sampled_token_ids.shape[1] != teacher_topk_ids.shape[1]:
+        sampled_token_ids = slice_input_tensor(sampled_token_ids, dim=1)
+    if get_ulysses_sequence_parallel_world_size() > 1 and advantages.shape[1] != teacher_topk_ids.shape[1]:
+        advantages = slice_input_tensor(advantages, dim=1)
+
+    assert sampled_token_ids.shape == advantages.shape == teacher_topk_ids.shape[:2], (
+        f"Expected sampled_token_ids and advantages to match teacher sequence shape {teacher_topk_ids.shape[:2]}, "
+        f"got {sampled_token_ids.shape=} and {advantages.shape=}."
+    )
+
+    sampled_token_ids = sampled_token_ids.to(device=teacher_topk_ids.device)
+    advantages = advantages.to(device=teacher_topk_log_probs.device, dtype=teacher_topk_log_probs.dtype).detach()
+    if shift_config.advantage_clip is not None:
+        advantages = advantages.clamp(min=-shift_config.advantage_clip, max=shift_config.advantage_clip)
+    shifts = advantages / shift_config.temperature
+
+    sampled_token_matches = teacher_topk_ids.eq(sampled_token_ids.unsqueeze(-1))
+    shifted_log_probs = teacher_topk_log_probs + sampled_token_matches.to(
+        teacher_topk_log_probs.dtype
+    ) * shifts.unsqueeze(-1)
+    if shift_config.normalize:
+        original_log_mass = torch.logsumexp(teacher_topk_log_probs.float(), dim=-1, keepdim=True)
+        shifted_log_mass = torch.logsumexp(shifted_log_probs.float(), dim=-1, keepdim=True)
+        shifted_log_probs = shifted_log_probs + (original_log_mass - shifted_log_mass).to(shifted_log_probs.dtype)
+
+    return shifted_log_probs, sampled_token_matches.any(dim=-1)
+
+
 def compute_forward_kl_topk(
     student_logits: torch.Tensor,
     teacher_topk_log_probs: torch.Tensor,
     teacher_topk_ids: torch.Tensor,
+    sampled_token_ids: torch.Tensor,
+    advantages: torch.Tensor,
     config: DistillationConfig,
     data_format: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -61,10 +114,20 @@ def compute_forward_kl_topk(
         teacher_topk_log_probs = slice_input_tensor(teacher_topk_log_probs, dim=1)
         teacher_topk_ids = slice_input_tensor(teacher_topk_ids, dim=1)
     assert teacher_topk_log_probs.shape[:2] == teacher_topk_ids.shape[:2] == student_logits.shape[:2]
+    teacher_topk_log_probs, sampled_token_matched = apply_advantage_shift_to_teacher_topk(
+        teacher_topk_log_probs=teacher_topk_log_probs,
+        teacher_topk_ids=teacher_topk_ids,
+        sampled_token_ids=sampled_token_ids,
+        advantages=advantages,
+        config=config,
+    )
 
     # 2. compute token-wise KL divergence across sp groups
-    student_log_probs = F.log_softmax(student_logits, dim=-1)
-    student_topk_log_probs = torch.gather(student_log_probs, dim=-1, index=teacher_topk_ids)
+    # Only the teacher top-k student log-probs are needed. Avoid materializing
+    # the full-vocabulary log_softmax tensor, which is very large for long
+    # sequences and must otherwise be kept for backward.
+    student_log_normalizer = torch.logsumexp(student_logits, dim=-1, keepdim=True)
+    student_topk_log_probs = torch.gather(student_logits, dim=-1, index=teacher_topk_ids) - student_log_normalizer
     student_mass = student_topk_log_probs.exp().sum(dim=-1)
     teacher_mass = teacher_topk_log_probs.exp().sum(dim=-1)
     loss_config: DistillationLossConfig = config.distillation_loss
@@ -73,4 +136,11 @@ def compute_forward_kl_topk(
         teacher_topk_log_probs = teacher_topk_log_probs.clamp_min(loss_config.log_prob_min_clamp)
     distillation_losses = kl_divergence(log_q=student_topk_log_probs, log_p=teacher_topk_log_probs)
 
-    return {"distillation_losses": distillation_losses, "student_mass": student_mass, "teacher_mass": teacher_mass}
+    outputs = {
+        "distillation_losses": distillation_losses,
+        "student_mass": student_mass,
+        "teacher_mass": teacher_mass,
+    }
+    if sampled_token_matched is not None:
+        outputs["advantage_shifted_teacher_matched"] = sampled_token_matched.float()
+    return outputs

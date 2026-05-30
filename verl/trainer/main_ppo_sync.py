@@ -1132,6 +1132,7 @@ class PPOTrainer:
     def _val_metrics_update(self, data_sources, sample_uids, reward_extra_infos_dict, sample_turns) -> dict[str, float]:
         data_src2var2metric2val = process_validation_metrics(data_sources, sample_uids, reward_extra_infos_dict)
         metric_dict = {}
+        core_metric_values = defaultdict(list)
         for data_source, var2metric2val in data_src2var2metric2val.items():
             core_var = "acc" if "acc" in var2metric2val else "reward"
             for var_name, metric2val in var2metric2val.items():
@@ -1147,6 +1148,12 @@ class PPOTrainer:
                         metric_sec = "val-aux"
                     pfx = f"{metric_sec}/{data_source}/{var_name}/{metric_name}"
                     metric_dict[pfx] = metric_val
+                    if metric_sec == "val-core":
+                        core_metric_values[(var_name, metric_name)].append(metric_val)
+
+        for (var_name, metric_name), metric_vals in core_metric_values.items():
+            if len(metric_vals) > 1:
+                metric_dict[f"val-core/avg/{var_name}/{metric_name}"] = float(np.mean(metric_vals))
 
         if len(sample_turns) > 0:
             sample_turns = np.array(sample_turns)
@@ -1488,9 +1495,21 @@ class PPOTrainer:
             if is_distillation_enabled(self.config.get("distillation"))
             else False
         )
+        distillation_loss_config = (
+            self.distillation_config.distillation_loss
+            if is_distillation_enabled(self.config.get("distillation"))
+            else None
+        )
+        distillation_skip_actor_log_probs = (
+            distillation_use_topk
+            and distillation_loss_config is not None
+            and not distillation_loss_config.use_policy_gradient
+            and not distillation_loss_config.use_task_rewards
+        )
         extra_info = {
             "calculate_entropy": calculate_entropy,
             "distillation_use_topk": distillation_use_topk,
+            "distillation_skip_actor_log_probs": distillation_skip_actor_log_probs,
             "global_batch_size": ppo_mini_batch_size,
             "mini_batch_size": ppo_mini_batch_size,
             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,

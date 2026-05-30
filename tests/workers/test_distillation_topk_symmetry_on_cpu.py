@@ -40,8 +40,10 @@ import pytest
 import torch
 from tensordict import TensorDict
 
+from verl.trainer.distillation.fsdp.losses import apply_advantage_shift_to_teacher_topk
 from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
+from verl.workers.config import AdvantageShiftedTeacherConfig, DistillationConfig, DistillationLossConfig
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 
 _VOCAB_SIZE = 8
@@ -157,3 +159,36 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding):
             f"Expected '{k}' to be a nested tensor (use_remove_padding={use_remove_padding}); "
             f"got {type(model_output[k])}"
         )
+
+
+def test_advantage_shifted_teacher_topk_renormalizes_sampled_token():
+    teacher_log_probs = torch.log(torch.tensor([[[0.5, 0.3, 0.2], [0.7, 0.2, 0.1]]]))
+    teacher_ids = torch.tensor([[[5, 6, 7], [8, 9, 10]]])
+    sampled_token_ids = torch.tensor([[6, 10]])
+    advantages = torch.tensor([[1.0, -1.0]])
+    config = DistillationConfig(
+        distillation_loss=DistillationLossConfig(
+            loss_mode="forward_kl_topk",
+            use_policy_gradient=False,
+            advantage_shifted_teacher=AdvantageShiftedTeacherConfig(
+                enabled=True,
+                temperature=1.0,
+                advantage_clip=None,
+                normalize=True,
+            ),
+        )
+    )
+
+    shifted_log_probs, matched = apply_advantage_shift_to_teacher_topk(
+        teacher_topk_log_probs=teacher_log_probs,
+        teacher_topk_ids=teacher_ids,
+        sampled_token_ids=sampled_token_ids,
+        advantages=advantages,
+        config=config,
+    )
+
+    shifted_probs = shifted_log_probs.exp()
+    assert torch.equal(matched, torch.tensor([[True, True]]))
+    torch.testing.assert_close(shifted_probs.sum(dim=-1), teacher_log_probs.exp().sum(dim=-1))
+    assert shifted_probs[0, 0, 1] > teacher_log_probs.exp()[0, 0, 1]
+    assert shifted_probs[0, 1, 2] < teacher_log_probs.exp()[0, 1, 2]

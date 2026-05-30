@@ -467,6 +467,10 @@ class vLLMHttpServer:
                 f"({self.config.max_model_len})."
             )
 
+        include_sampled_token_in_prompt_logprobs = sampling_params.pop(
+            "include_sampled_token_in_prompt_logprobs", False
+        )
+
         # Determine max_tokens from sampling_params or use configured response_length as default
         if "max_tokens" in sampling_params:
             max_tokens = sampling_params.pop("max_tokens")
@@ -547,6 +551,7 @@ class vLLMHttpServer:
             output=final_res,
             num_prompt_logprobs=sampling_params.prompt_logprobs,
             result_dict=extra_fields,
+            include_sampled_token=include_sampled_token_in_prompt_logprobs,
         )
         token_ids = final_res.outputs[0].token_ids
         log_probs = None
@@ -954,6 +959,9 @@ class vLLMReplica(RolloutReplica):
             )
             node_id = worker_node_ids[node_rank * gpus_per_replica_node]
             prefix = self._get_server_name_prefix()
+            role_port_offset = 20000 if self.is_reward_model else 10000 if self.is_teacher_model else 0
+            vllm_port_base = int(os.getenv("VERL_VLLM_PORT_BASE", os.getenv("VLLM_PORT", "30000")))
+            vllm_port = vllm_port_base + role_port_offset + self.replica_rank * 100 + node_rank * 10
             if self.is_reward_model:
                 name = f"{prefix}server_reward_{self.replica_rank}_{node_rank}{self.name_suffix}"
             elif self.is_teacher_model:
@@ -974,6 +982,11 @@ class vLLMReplica(RolloutReplica):
                         # https://docs.vllm.ai/en/latest/usage/troubleshooting.html?h=nccl_cumem_enable#known-issues
                         # https://github.com/vllm-project/vllm/blob/c6b0a7d3ba03ca414be1174e9bd86a97191b7090/vllm/worker/worker_base.py#L445
                         "NCCL_CUMEM_ENABLE": "0",
+                        # vLLM's multiprocessing executor probes an open TCP port
+                        # before worker subprocesses bind it. Multiple rollout
+                        # replicas starting at the same time can otherwise race
+                        # into the same default port.
+                        "VLLM_PORT": str(vllm_port),
                     }
                 },
                 name=name,

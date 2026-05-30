@@ -143,6 +143,48 @@ def no_padding_2_padding(tensor: torch.Tensor, data: TensorDict) -> torch.Tensor
     return output
 
 
+def response_to_prediction_no_padding(tensor: torch.Tensor, data: TensorDict) -> torch.Tensor:
+    """Place padded response values on no-padding next-token prediction positions.
+
+    Model outputs at sequence position ``t`` predict token ``t + 1``. A response
+    tensor value for response token ``r`` therefore belongs to the sequence position
+    immediately before that token.
+    """
+    assert tensor.dim() >= 2, f"Expected a padded response tensor, got shape {tuple(tensor.shape)}"
+    prompt_ids = data["prompts"]
+    response_ids = data["responses"]
+    response_mask = data["response_mask"]
+    if response_mask.is_nested:
+        response_mask = response_mask.to_padded_tensor(False)
+
+    if prompt_ids.is_nested:
+        prompt_lens = prompt_ids.offsets().diff()
+        response_lens = response_ids.offsets().diff()
+    else:
+        attention_mask = data["attention_mask"]
+        assert not attention_mask.is_nested
+        prompt_lens = attention_mask[:, : prompt_ids.shape[1]].sum(dim=1)
+        response_lens = attention_mask[:, prompt_ids.shape[1] :].sum(dim=1)
+
+    sequence_lens = prompt_lens + response_lens
+    sequence_offsets = sequence_lens.cumsum(dim=0)
+    total_nnz = int(sequence_offsets[-1].item())
+    output = tensor.new_zeros((total_nnz, *tensor.shape[2:]))
+
+    for i, (resp_len, seq_offset) in enumerate(zip(response_lens, sequence_offsets, strict=True)):
+        resp_len_int = int(resp_len.item())
+        if resp_len_int <= 0:
+            continue
+        start = int(seq_offset.item()) - resp_len_int - 1
+        end = int(seq_offset.item()) - 1
+        output[start:end] = tensor[i, :resp_len_int]
+        valid_mask = response_mask[i, :resp_len_int].bool()
+        if not torch.all(valid_mask):
+            output[start:end][~valid_mask] = 0
+
+    return output
+
+
 def build_attention_mask_from_nested(input_ids: torch.Tensor, max_seq_len: int | None = None) -> torch.Tensor:
     """Build a padded full-sequence attention mask from nested input ids."""
     assert input_ids.is_nested, "input_ids must be a nested tensor"

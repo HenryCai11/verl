@@ -128,6 +128,12 @@ class RolloutReplica(ABC):
         self._server_address: str = None
         self._server_handle: ActorHandle = None
 
+    def _get_worker_master_port_range(self) -> list[int]:
+        port_base = int(os.getenv("VERL_ROLLOUT_WORKER_PORT_BASE", "45000"))
+        role_port_offset = 4000 if self.is_reward_model else 2000 if self.is_teacher_model else 0
+        start = port_base + role_port_offset + self.replica_rank * 100
+        return [start, start + 100]
+
     async def init_hybrid(self, worker_group: RayWorkerGroup):
         """Init hybrid rollout server, rollout engine and training engine(fsdp/megatron) fused in same process.
 
@@ -182,6 +188,7 @@ class RolloutReplica(ABC):
             name_prefix=name_prefix,
             use_gpu=use_gpu,
             device_name="cuda" if not is_torch_npu_available(check_device=False) else "npu",
+            master_port_range=self._get_worker_master_port_range(),
         )
         self.workers = worker_group.workers
         await self.launch_servers()
@@ -221,6 +228,7 @@ class RolloutReplica(ABC):
             name_prefix=name_prefix,
             use_gpu=True,
             device_name="cuda" if not is_torch_npu_available(check_device=False) else "npu",
+            master_port_range=self._get_worker_master_port_range(),
         )
         self.workers = worker_group.workers
         await self.launch_servers()

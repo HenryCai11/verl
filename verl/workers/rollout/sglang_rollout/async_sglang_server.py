@@ -63,6 +63,7 @@ def _extract_prompt_logprobs_sglang(
     num_prompt_logprobs: int,
     sequence_length: int,
     result_dict: dict[str, list],
+    include_sampled_token: bool = False,
 ) -> None:
     """Shape SGLang input-logprobs into the vLLM ``extract_prompt_logprobs`` contract.
     Populates ``result_dict`` with two ``[sequence_length, max(num_prompt_logprobs, 1)]``
@@ -94,6 +95,12 @@ def _extract_prompt_logprobs_sglang(
             assert len(ids) == num_prompt_logprobs, (
                 f"SGLang returned {len(ids)} top logprobs at position {position}, expected {num_prompt_logprobs}."
             )
+            if include_sampled_token:
+                sampled_logprob, sampled_token_id, _ = input_token_logprobs[position]
+                sampled_token_id = int(sampled_token_id)
+                if sampled_token_id not in ids:
+                    ids[-1] = sampled_token_id
+                    logprobs[-1] = float(sampled_logprob)
             prompt_ids_ls.append(ids)
             prompt_logprobs_ls.append(logprobs)
     # Trailing dummy row so total length == len(sequence_ids), matching vLLM.
@@ -564,6 +571,10 @@ class SGLangHttpServer:
         sampling_params["max_new_tokens"] = max_new_tokens
         return_logprob = sampling_params.pop("logprobs", False)
 
+        include_sampled_token_in_prompt_logprobs = sampling_params.pop(
+            "include_sampled_token_in_prompt_logprobs", False
+        )
+
         # vLLM-style "prompt_logprobs=K" from the distillation teacher: request
         # input-token logprobs for every position (top-K when K>0, sampled-token
         # logprob only when K==0). Translate to SGLang's per-request logprob API.
@@ -650,6 +661,7 @@ class SGLangHttpServer:
                 num_prompt_logprobs=prompt_logprobs,
                 sequence_length=len(prompt_ids),
                 result_dict=extra_fields,
+                include_sampled_token=include_sampled_token_in_prompt_logprobs,
             )
 
         return TokenOutput(

@@ -20,10 +20,11 @@ from tensordict import TensorDict
 
 from verl.base_config import BaseConfig
 from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
+from verl.utils import tensordict_utils as tu
 from verl.utils.metric import AggregationType, Metric
 from verl.workers.config import ActorConfig, DistillationConfig, DistillationLossConfig
 from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.padding import no_padding_2_padding
+from verl.workers.utils.padding import no_padding_2_padding, response_to_prediction_no_padding
 
 DistillationLossFn = Callable[
     [
@@ -134,9 +135,19 @@ def compute_topk_loss(
     - student_mass: (bsz, seqlen/cp_size)
     - teacher_mass: (bsz, seqlen/cp_size)
     """
+    loss_config = distillation_config.distillation_loss
+    shift_labels = tu.get_non_tensor_data(data, "shift_labels", None)
+    if loss_config.advantage_shifted_teacher.enabled:
+        if config.strategy == "megatron":
+            raise NotImplementedError(
+                "advantage_shifted_teacher is currently only implemented for FSDP top-k distillation."
+            )
+        if shift_labels is None or "advantages" not in data:
+            raise ValueError("advantage_shifted_teacher requires shift_labels and advantages in the actor batch.")
+
     match config.strategy:
         # VeOmni uses FSDP2 internally, so its loss computation is identical to FSDP.
-        case "fsdp" | "veomni":
+        case "fsdp" | "fsdp2" | "veomni":
             import verl.trainer.distillation.fsdp.losses as fsdp_losses
 
             distillation_loss_fn = fsdp_losses.compute_forward_kl_topk
@@ -151,6 +162,12 @@ def compute_topk_loss(
         student_logits=student_logits,
         teacher_topk_log_probs=data["teacher_logprobs"],
         teacher_topk_ids=data["teacher_ids"],
+        sampled_token_ids=shift_labels,
+        advantages=(
+            response_to_prediction_no_padding(data["advantages"], data)
+            if loss_config.advantage_shifted_teacher.enabled
+            else None
+        ),
         config=distillation_config,
         data_format=data_format,
     )
@@ -207,9 +224,10 @@ def distillation_ppo_loss(
     # Called as final policy loss
     distillation_loss_config = distillation_config.distillation_loss
     distill_loss, distill_metrics = distillation_loss(config, distillation_config, model_output, data)
-    policy_loss, policy_metrics = ppo_loss(config, model_output, data, dp_group)
-    if not distillation_loss_config.use_task_rewards:
-        policy_loss = 0.0
+    if distillation_loss_config.use_task_rewards:
+        policy_loss, policy_metrics = ppo_loss(config, model_output, data, dp_group)
+    else:
+        policy_loss, policy_metrics = 0.0, {}
 
     # Combine distillation with policy loss
     policy_metrics.update(distill_metrics)
@@ -308,6 +326,9 @@ def compute_forward_kl_topk(
     distillation_losses = no_padding_2_padding(model_output["distillation_losses"], data)
     student_mass = no_padding_2_padding(model_output["student_mass"], data)
     teacher_mass = no_padding_2_padding(model_output["teacher_mass"], data)
+    advantage_shifted_teacher_matched = model_output.get("advantage_shifted_teacher_matched", None)
+    if advantage_shifted_teacher_matched is not None:
+        advantage_shifted_teacher_matched = no_padding_2_padding(advantage_shifted_teacher_matched, data)
     if data["response_mask"].is_nested:
         response_mask_bool = data["response_mask"].bool().to_padded_tensor(False)
     else:
@@ -325,6 +346,10 @@ def compute_forward_kl_topk(
         "distillation/teacher_mass_min": Metric(AggregationType.MIN, teacher_mass.min()),
         "distillation/teacher_mass_max": Metric(AggregationType.MAX, teacher_mass.max()),
     }
+    if advantage_shifted_teacher_matched is not None:
+        distillation_metrics["distillation/advantage_shifted_teacher_match_rate"] = (
+            advantage_shifted_teacher_matched[response_mask_bool].mean().item()
+        )
 
     # Due to use of top-k, student and teacher distributions don't sum to 1 -> divergences can be negative.
     distillation_losses = distillation_losses.clamp_min(0.0)

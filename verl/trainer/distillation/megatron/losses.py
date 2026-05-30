@@ -222,6 +222,8 @@ def compute_forward_kl_topk(
     student_logits: torch.Tensor,
     teacher_topk_log_probs: torch.Tensor,
     teacher_topk_ids: torch.Tensor,
+    sampled_token_ids: torch.Tensor,
+    advantages: torch.Tensor,
     config: DistillationConfig,
     data_format: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -239,6 +241,10 @@ def compute_forward_kl_topk(
     - teacher_mass: (bsz, seqlen/cp_size)
     """
     assert teacher_topk_log_probs.is_nested and teacher_topk_ids.is_nested
+    if config.distillation_loss.advantage_shifted_teacher.enabled:
+        raise NotImplementedError(
+            "advantage_shifted_teacher is currently only implemented for FSDP top-k distillation."
+        )
 
     # 1. split across cp groups (bsz, seqlen, topk) => (bsz, seqlen/cp_size, topk)
     if data_format == "thd":

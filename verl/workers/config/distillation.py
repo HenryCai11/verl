@@ -22,10 +22,39 @@ from verl.utils.config import omega_conf_to_dataclass
 
 from .rollout import RolloutConfig
 
-__all__ = ["DistillationLossConfig", "DistillationTeacherModelConfig", "DistillationConfig"]
+__all__ = [
+    "AdvantageShiftedTeacherConfig",
+    "DistillationLossConfig",
+    "DistillationTeacherModelConfig",
+    "DistillationConfig",
+]
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+@dataclass
+class AdvantageShiftedTeacherConfig(BaseConfig):
+    """Configuration for advantage-shifted teacher top-k distributions.
+
+    enabled (bool):
+        Whether to shift the teacher top-k distribution with sampled-token advantages.
+    temperature (float):
+        Divide advantages by this value before adding them to teacher log probabilities.
+    advantage_clip (float, optional):
+        Symmetric clamp for advantages before scaling. If None, no clipping is applied.
+    normalize (bool):
+        Whether to re-normalize the shifted top-k distribution back to the original top-k mass.
+    """
+
+    enabled: bool = False
+    temperature: float = 1.0
+    advantage_clip: Optional[float] = 5.0
+    normalize: bool = True
+
+    def __post_init__(self):
+        if self.temperature <= 0:
+            raise ValueError(f"advantage_shifted_teacher.temperature must be > 0, got {self.temperature}.")
 
 
 @dataclass
@@ -69,6 +98,8 @@ class DistillationLossConfig(BaseConfig):
     loss_max_clamp: Optional[float] = 10.0
     log_prob_min_clamp: Optional[float] = -10.0
 
+    advantage_shifted_teacher: AdvantageShiftedTeacherConfig = field(default_factory=AdvantageShiftedTeacherConfig)
+
     use_policy_gradient: bool = True
     policy_loss_mode: str = "vanilla"
     clip_ratio: float = 0.2
@@ -104,6 +135,18 @@ class DistillationLossConfig(BaseConfig):
                 " token's logprob ∇logπ(a), so the top-k distributional signal (how non-sampled logits "
                 "should move) is largely unused."
             )
+
+        if self.advantage_shifted_teacher.enabled:
+            if self.loss_mode != "forward_kl_topk":
+                raise ValueError(
+                    "advantage_shifted_teacher is only supported for loss_mode='forward_kl_topk', "
+                    f"but got {self.loss_mode!r}."
+                )
+            if self.use_policy_gradient:
+                raise ValueError(
+                    "advantage_shifted_teacher requires use_policy_gradient=False. The shifted teacher "
+                    "distribution is a supervised top-k KL target, not a sampled KL reward."
+                )
 
         if not self.use_policy_gradient and self.loss_mode == "k1":
             raise ValueError(

@@ -60,6 +60,9 @@ class SamplingConfig(BaseConfig):
     top_p: float = 1.0
     do_sample: bool = True
     n: int = 1
+    # Optional validation-only response length override. None falls back to
+    # RolloutConfig.response_length.
+    response_length: Optional[int] = None
 
 
 @dataclass

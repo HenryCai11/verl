@@ -23,6 +23,7 @@ from verl.workers.utils.padding import (
     no_padding_2_padding,
     response_from_nested,
     response_to_nested,
+    response_to_prediction_no_padding,
 )
 
 
@@ -133,6 +134,36 @@ def test_padding_conversion_without_log_probs():
     assert data_converted["position_ids"].is_nested
     assert "old_log_probs" not in data_converted
     assert "ref_log_prob" not in data_converted
+
+
+def test_response_to_prediction_no_padding_aligns_response_advantages():
+    prompts = torch.tensor([[11, 12, 0], [21, 22, 23]])
+    responses = torch.tensor([[31, 32, 0], [41, 42, 43]])
+    attention_mask = torch.tensor([[1, 1, 0, 1, 1, 0], [1, 1, 1, 1, 1, 1]])
+    response_mask = torch.tensor([[1, 1, 0], [1, 0, 1]])
+    position_ids = torch.arange(6).unsqueeze(0).expand(2, -1)
+    advantages = torch.tensor([[0.1, 0.2, 9.9], [1.1, 8.8, 1.3]])
+
+    data = TensorDict(
+        {
+            "input_ids": torch.tensor([[11, 12, 31, 32, 0, 0], [21, 22, 23, 41, 42, 43]]),
+            "prompts": prompts,
+            "responses": responses,
+            "attention_mask": attention_mask,
+            "response_mask": response_mask,
+            "position_ids": position_ids,
+            "advantages": advantages,
+        },
+        batch_size=[],
+    )
+    data = left_right_2_no_padding(data)
+
+    aligned = response_to_prediction_no_padding(advantages, data)
+
+    # The unpadded sequences are [11, 12, 31, 32] and [21, 22, 23, 41, 42, 43].
+    # Response token advantages live on the previous prediction position.
+    expected = torch.tensor([0.0, 0.1, 0.2, 0.0, 0.0, 0.0, 1.1, 0.0, 1.3, 0.0])
+    torch.testing.assert_close(aligned, expected)
 
 
 def test_padding_roundtrip():
